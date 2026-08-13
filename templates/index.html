@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <meta name="description" content="A private two-person temporary chat.">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+  <title>Private Chat</title>
+</head>
+<body class="center-page">
+  <main class="card home-card">
+    <div class="brand-row">
+      <span class="brand-icon">💬</span>
+      <h1>Private Chat</h1>
+    </div>
+    <p>One PIN. Two people. No account.</p>
+    <button id="createBtn">Create Chat</button>
+
+    <div class="divider"><span>OR</span></div>
+
+    <label class="field-label" for="pinInput">Enter chat PIN</label>
+    <div class="join-row">
+      <input id="pinInput" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit PIN" autocomplete="off">
+      <button id="joinBtn" class="secondary">Join</button>
+    </div>
+    <p id="error" class="error"></p>
+
+    <button id="installBtn" class="secondary hidden">Install App</button>
+    <p class="tiny-note">Chat history stays on this device for 2 days.</p>
+  </main>
+
+  <script>
+    const pinInput = document.getElementById('pinInput');
+    const error = document.getElementById('error');
+    const installBtn = document.getElementById('installBtn');
+    let deferredInstallPrompt = null;
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+
+    window.addEventListener('beforeinstallprompt', event => {
+      event.preventDefault();
+      deferredInstallPrompt = event;
+      installBtn.classList.remove('hidden');
+    });
+
+    installBtn.onclick = async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+      deferredInstallPrompt = null;
+      installBtn.classList.add('hidden');
+    };
+
+    document.getElementById('createBtn').onclick = async () => {
+      try {
+        const res = await fetch('/api/room', { method: 'POST' });
+        const data = await res.json();
+        window.location.href = `/chat/${data.room_id}`;
+      } catch {
+        error.textContent = 'Could not create the chat. Please try again.';
+      }
+    };
+
+    document.getElementById('joinBtn').onclick = () => {
+      const pin = pinInput.value.trim();
+      if (!/^\d{6}$/.test(pin)) {
+        error.textContent = 'Enter a valid 6-digit PIN.';
+        return;
+      }
+      window.location.href = `/chat/${pin}`;
+    };
+
+    pinInput.addEventListener('input', () => {
+      pinInput.value = pinInput.value.replace(/\D/g, '').slice(0, 6);
+      error.textContent = '';
+    });
+    pinInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') document.getElementById('joinBtn').click();
+    });
+  </script>
+</body>
+</html>

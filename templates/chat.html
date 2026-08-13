@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <meta name="description" content="A private two-person temporary chat.">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <title>Private Chat</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="chat-shell">
+    <header class="chat-header">
+      <div>
+        <h1>Private Chat</h1>
+        <div id="status">Connecting…</div>
+        <div class="pin-line">PIN: <strong id="pinDisplay"></strong></div>
+      </div>
+      <div class="header-actions">
+        <button id="notifyBtn" class="secondary">Enable Notifications</button>
+        <button id="copyBtn" class="secondary">Copy PIN</button>
+      </div>
+    </header>
+
+    <section id="historyNotice" class="history-notice hidden"></section>
+    <section id="messages" class="messages"></section>
+
+    <form id="messageForm" class="composer">
+      <label class="icon-btn" title="Send image">
+        📎
+        <input id="imageInput" type="file" accept="image/*" hidden>
+      </label>
+      <button id="recordBtn" class="record-btn" type="button" title="Record voice message">🎤</button>
+      <input id="textInput" autocomplete="off" maxlength="5000" placeholder="Type a message…">
+      <button type="submit">Send</button>
+    </form>
+  </main>
+
+  <div id="overlay" class="overlay hidden">
+    <div class="card">
+      <h2 id="overlayTitle">Chat is full</h2>
+      <p id="overlayText">Only two people can join this chat.</p>
+    </div>
+  </div>
+
+  <script>
+    const roomId = location.pathname.split('/').pop();
+    const wsProtocol = location.protocol === 'https:' ? 'wss' : 'ws';
+    const messages = document.getElementById('messages');
+    const status = document.getElementById('status');
+    const textInput = document.getElementById('textInput');
+    const form = document.getElementById('messageForm');
+    const imageInput = document.getElementById('imageInput');
+    const recordBtn = document.getElementById('recordBtn');
+    const pinDisplay = document.getElementById('pinDisplay');
+    const notifyBtn = document.getElementById('notifyBtn');
+    const historyNotice = document.getElementById('historyNotice');
+    const HISTORY_DAYS = 2;
+    const HISTORY_MS = HISTORY_DAYS * 24 * 60 * 60 * 1000;
+    const DB_NAME = 'privateChatHistory';
+    const DB_VERSION = 1;
+    const STORE = 'messages';
+    let mediaRecorder = null;
+    let recordedChunks = [];
+    let recordStartedAt = 0;
+    let notificationTitleCount = 0;
+    const CLIENT_ID_KEY = 'privateChatClientId';
+    let clientId = localStorage.getItem(CLIENT_ID_KEY);
+    if (!clientId) {
+      clientId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      localStorage.setItem(CLIENT_ID_KEY, clientId);
+    }
+    let pushEnabled = false;
+    let ws = null;
+    let reconnectTimer = null;
+    let hiddenDisconnectTimer = null;
+    let intentionallyDisconnected = false;
+
+    pinDisplay.textContent = roomId;
+
+    function openDb() {
+      return new Promise((resolve, reject) => {
+        const request = indexedDB.open(DB_NAME, DB_VERSION);
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(STORE)) {
+            const store = db.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+            store.createIndex('roomId', 'roomId', { unique: false });
+            store.createIndex('createdAt', 'createdAt', { unique: false });
+          }
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+
+    async function saveHistory(data, mine) {
+      try {
+        const db = await openDb();
+        const tx = db.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).add({ roomId, mine, data, createdAt: Date.now() });
+        await new Promise((resolve, reject) => {
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (e) {
+        console.warn('Could not save local chat history', e);
+      }
+    }
+
+    async function loadHistory() {
+      try {
+        const db = await openDb();
+        const cutoff = Date.now() - HISTORY_MS;
+        const rows = await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readonly');
+          const req = tx.objectStore(STORE).index('roomId').getAll(IDBKeyRange.only(roomId));
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        const valid = rows.filter(row => row.createdAt >= cutoff).sort((a, b) => a.createdAt - b.createdAt);
+        const expired = rows.filter(row => row.createdAt < cutoff);
+        if (expired.length) {
+          const tx = db.transaction(STORE, 'readwrite');
+          for (const row of expired) tx.objectStore(STORE).delete(row.id);
+        }
+        if (valid.length) {
+          historyNotice.textContent = `Showing messages saved on this device from the last ${HISTORY_DAYS} days.`;
+          historyNotice.classList.remove('hidden');
+          for (const row of valid) renderData(row.data, row.mine, false);
+        }
+      } catch (e) {
+        console.warn('Could not load local chat history', e);
+      }
+    }
+
+    function renderData(data, mine = false, persist = true) {
+      if (data.type === 'text') textMessage(data.text, mine, persist);
+      if (data.type === 'image') imageMessage(data, mine, persist);
+      if (data.type === 'audio') audioMessage(data, mine, persist);
+    }
+
+    function notifyIncoming(data) {
+      notificationTitleCount += 1;
+      const baseTitle = 'Private Chat';
+      document.title = `(${notificationTitleCount}) ${baseTitle}`;
+
+    }
+
+    function resetTitleCount() {
+      notificationTitleCount = 0;
+      document.title = 'Private Chat';
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) resetTitleCount();
+    });
+
+    async function getPushPublicKey() {
+      const res = await fetch('/api/push/public-key', { cache: 'no-store' });
+      return res.json();
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - base64String.length % 4) % 4);
+      const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const rawData = atob(base64);
+      return Uint8Array.from([...rawData].map(char => char.charCodeAt(0)));
+    }
+
+    async function registerServiceWorker() {
+      if (!('serviceWorker' in navigator)) return null;
+      return navigator.serviceWorker.register('/sw.js');
+    }
+
+    async function syncPushSubscription() {
+      if (!('PushManager' in window) || !('Notification' in window)) return false;
+      const config = await getPushPublicKey();
+      if (!config.enabled || !config.publicKey) return false;
+
+      const registration = await registerServiceWorker();
+      const existing = await registration.pushManager.getSubscription();
+      const subscription = existing || await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(config.publicKey)
+      });
+
+      const response = await fetch('/api/push/subscribe', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ room_id: roomId, client_id: clientId, subscription: subscription.toJSON() })
+      });
+      if (!response.ok) throw new Error('Could not register push subscription');
+      pushEnabled = true;
+      return true;
+    }
+
+    function updateNotifyButton() {
+      if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+        notifyBtn.textContent = 'Notifications Unsupported';
+        notifyBtn.disabled = true;
+      } else if (Notification.permission === 'granted' && pushEnabled) {
+        notifyBtn.textContent = 'Notifications On';
+      } else if (Notification.permission === 'denied') {
+        notifyBtn.textContent = 'Notifications Blocked';
+      } else {
+        notifyBtn.textContent = 'Enable Notifications';
+      }
+    }
+
+    notifyBtn.onclick = async () => {
+      if (!('Notification' in window)) return;
+      try {
+        const permission = await Notification.requestPermission();
+        if (permission !== 'granted') {
+          updateNotifyButton();
+          return;
+        }
+        await syncPushSubscription();
+        updateNotifyButton();
+      } catch (error) {
+        console.error(error);
+        notifyBtn.textContent = 'Push setup failed';
+      }
+    };
+
+    (async () => {
+      try {
+        await registerServiceWorker();
+        if ('Notification' in window && Notification.permission === 'granted') {
+          await syncPushSubscription();
+        }
+      } catch (error) {
+        console.warn('Background push setup failed', error);
+      } finally {
+        updateNotifyButton();
+      }
+    })();
+
+    function addMessage(content, mine) {
+      const row = document.createElement('div');
+      row.className = `message-row ${mine ? 'mine' : 'theirs'}`;
+      row.appendChild(content);
+      messages.appendChild(row);
+      messages.scrollTop = messages.scrollHeight;
+    }
+
+    function textMessage(text, mine = false, persist = true) {
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = text;
+      addMessage(bubble, mine);
+      if (persist) saveHistory({ type: 'text', text }, mine);
+    }
+
+    function imageMessage(data, mine = false, persist = true) {
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble image-bubble';
+      const img = document.createElement('img');
+      img.src = `data:${data.mime};base64,${data.data}`;
+      img.alt = data.name || 'Shared image';
+      img.loading = 'lazy';
+      bubble.appendChild(img);
+      addMessage(bubble, mine);
+      if (persist) saveHistory({ type: 'image', name: data.name, mime: data.mime, data: data.data }, mine);
+    }
+
+    function audioMessage(data, mine = false, persist = true) {
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble audio-bubble';
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.preload = 'metadata';
+      audio.src = `data:${data.mime};base64,${data.data}`;
+      bubble.appendChild(audio);
+      const label = document.createElement('div');
+      label.className = 'audio-label';
+      label.textContent = data.name || 'Voice message';
+      bubble.appendChild(label);
+      addMessage(bubble, mine);
+      if (persist) saveHistory({ type: 'audio', name: data.name, mime: data.mime, data: data.data }, mine);
+    }
+
+    function audioMessageLocal(blob, data, persist = true) {
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble audio-bubble';
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.preload = 'metadata';
+      audio.src = URL.createObjectURL(blob);
+      bubble.appendChild(audio);
+      const label = document.createElement('div');
+      label.className = 'audio-label';
+      label.textContent = data.name || 'Voice message';
+      bubble.appendChild(label);
+      addMessage(bubble, true);
+      if (persist) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const base64 = reader.result.split(',')[1];
+          saveHistory({ type: 'audio', name: data.name, mime: data.mime, data: base64 }, true);
+        };
+        reader.readAsDataURL(blob);
+      }
+    }
+
+    function setRecordingState(recording) {
+      recordBtn.classList.toggle('recording', recording);
+      recordBtn.textContent = recording ? '⏹' : '🎤';
+      recordBtn.title = recording ? 'Stop recording' : 'Record voice message';
+    }
+
+    async function startRecording() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        alert('Audio recording is not supported in this browser.');
+        return;
+      }
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const options = {};
+        const preferred = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg'];
+        const supported = preferred.find(type => window.MediaRecorder?.isTypeSupported?.(type));
+        if (supported) options.mimeType = supported;
+        mediaRecorder = new MediaRecorder(stream, options);
+        recordedChunks = [];
+        recordStartedAt = Date.now();
+        mediaRecorder.ondataavailable = event => {
+          if (event.data.size) recordedChunks.push(event.data);
+        };
+        mediaRecorder.onstop = async () => {
+          stream.getTracks().forEach(track => track.stop());
+          const durationMs = Date.now() - recordStartedAt;
+          if (durationMs < 300 || recordedChunks.length === 0) return;
+          const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+          if (blob.size > 4 * 1024 * 1024) {
+            alert('Please keep voice messages under 4 MB.');
+            return;
+          }
+          if (!ws || ws.readyState !== WebSocket.OPEN) {
+            alert('The chat connection is not available. Please wait for the connection and try again.');
+            return;
+          }
+          const extension = (blob.type.split('/')[1] || 'webm').split(';')[0];
+          const name = `voice-message.${extension}`;
+          const payload = { type: 'audio', name, mime: blob.type, data: null };
+          try {
+            ws.send(JSON.stringify({ type: 'audio_binary_start', name, mime: blob.type }));
+            ws.send(await blob.arrayBuffer());
+            audioMessageLocal(blob, payload, true);
+          } catch (error) {
+            console.error('Audio send failed', error);
+            alert('Could not send the voice message. Please try again.');
+          }
+        };
+        mediaRecorder.start();
+        setRecordingState(true);
+      } catch {
+        alert('Microphone access was denied or unavailable.');
+      }
+    }
+
+    function stopRecording() {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+      setRecordingState(false);
+    }
+
+    function sendVisibility() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({type: 'visibility', visible: !document.hidden}));
+      }
+    }
+
+    function scheduleReconnect() {
+      if (intentionallyDisconnected || document.hidden || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectWebSocket();
+      }, 1000);
+    }
+
+    function closeForBackground() {
+      if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
+      hiddenDisconnectTimer = setTimeout(() => {
+        if (document.hidden && ws && ws.readyState === WebSocket.OPEN) {
+          ws.close(1000, 'background');
+        }
+      }, 15000);
+    }
+
+    function connectWebSocket() {
+      if (intentionallyDisconnected || document.hidden) return;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+      const url = `${wsProtocol}://${location.host}/ws/${roomId}?client_id=${encodeURIComponent(clientId)}`;
+      ws = new WebSocket(url);
+
+      ws.onopen = () => {
+        sendVisibility();
+        status.textContent = 'Waiting for the other person…';
+        if (hiddenDisconnectTimer) clearTimeout(hiddenDisconnectTimer);
+      };
+
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'joined') {
+          status.textContent = data.position === 1 ? 'Waiting for the other person…' : 'Connected';
+        }
+        if (data.type === 'presence') {
+          status.textContent = data.online ? 'Connected • 2 people' : 'Waiting for the other person…';
+        }
+        if (data.type === 'text') { textMessage(data.text, false); notifyIncoming(data); }
+        if (data.type === 'image') { imageMessage(data, false); notifyIncoming(data); }
+        if (data.type === 'audio') { audioMessage(data, false); notifyIncoming(data); }
+        if (data.type === 'full') {
+          document.getElementById('overlayTitle').textContent = 'Chat is full';
+          document.getElementById('overlayText').textContent = 'Only two people can join this chat.';
+          document.getElementById('overlay').classList.remove('hidden');
+          status.textContent = 'Chat is full';
+        }
+        if (data.type === 'not_found') {
+          document.getElementById('overlayTitle').textContent = 'Chat not found';
+          document.getElementById('overlayText').textContent = 'This PIN is invalid or the temporary room has expired.';
+          document.getElementById('overlay').classList.remove('hidden');
+          status.textContent = 'Chat not found';
+        }
+      };
+
+      ws.onclose = () => {
+        if (!document.getElementById('overlay').classList.contains('hidden')) return;
+        if (document.hidden) {
+          status.textContent = 'Background mode • notifications on';
+        } else {
+          status.textContent = 'Reconnecting…';
+          scheduleReconnect();
+        }
+      };
+
+      ws.onerror = () => {};
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        resetTitleCount();
+        intentionallyDisconnected = false;
+        connectWebSocket();
+      } else {
+        sendVisibility();
+        closeForBackground();
+      }
+    });
+
+    loadHistory();
+    connectWebSocket();
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = textInput.value.trim();
+      if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const payload = { type: 'text', text };
+      ws.send(JSON.stringify(payload));
+      textMessage(text, true);
+      textInput.value = '';
+      textInput.focus();
+    });
+
+    imageInput.addEventListener('change', async () => {
+      const file = imageInput.files[0];
+      if (!file || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (file.size > 5 * 1024 * 1024) {
+        alert('Please choose an image smaller than 5 MB.');
+        imageInput.value = '';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base64 = reader.result.split(',')[1];
+        const payload = { type: 'image', name: file.name, mime: file.type, data: base64 };
+        ws.send(JSON.stringify(payload));
+        imageMessage(payload, true);
+      };
+      reader.readAsDataURL(file);
+      imageInput.value = '';
+    });
+
+    recordBtn.addEventListener('click', () => {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') stopRecording();
+      else startRecording();
+    });
+
+    document.getElementById('copyBtn').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(roomId);
+        const btn = document.getElementById('copyBtn');
+        const old = btn.textContent;
+        btn.textContent = 'PIN Copied!';
+        setTimeout(() => btn.textContent = old, 1200);
+      } catch {
+        alert(`Chat PIN: ${roomId}`);
+      }
+    };
+  </script>
+</body>
+</html>
